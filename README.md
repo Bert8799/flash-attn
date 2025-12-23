@@ -1,0 +1,1 @@
+Acknowledgement This project is based on/derived from [flash-attention-minimal](https://github.com/tspeterkim/flash-attention-minimal) by Peter Kim, licensed under the Apache License 2.0.
