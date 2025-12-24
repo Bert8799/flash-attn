@@ -1,0 +1,23 @@
+CompileFlags:
+  Add: [
+    "-xcuda",
+    "--cuda-path=/path/to/cuda",
+    "--cuda-gpu-arch=sm_80",
+    "-I/path/to/libtorch/include",
+    "-I/path/to/libtorch/include/torch/csrc/api/include",
+    "-D__CUDA_ARCH__=800",
+    "-Wno-unknown-cuda-constant",
+    "-Wno-unknown-attributes"
+  ]
+  Remove: [
+    "-forward-unknown-to-host-compiler",
+    "--options-file",
+    "--D_GLIBCXX_USE_CXX11_ABI=*",
+    "--diag_suppress=*",
+    "-Xcompiler=*",
+    "-gencode*",
+    "-Xcudafe*",
+    "--expt-*",
+    "--use_fast_math",
+    "-G"
+  ]

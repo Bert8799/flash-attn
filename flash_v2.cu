@@ -1,14 +1,15 @@
-// Modified by Bert8799 on 2025-12-24
+// Modified by Bert8799 on 2025-12-25
 #include <torch/types.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
 
 __global__
 void forward_kernel(const float* Q, const float* K, const float* V, const int N, const int d,
-                    const int Tc, const int Tr, const int Bc, const int Br, const float softmax_scale,
+                    const int Tc, const int Bc, const int Br, const float softmax_scale,
                     float* O) {
     int tx = threadIdx.x;
-    int bx = blockIdx.x; int by = blockIdx.y;  // batch and head index
+    // batch, head index and query block index
+    int bx = blockIdx.x; int by = blockIdx.y; int bz = blockIdx.z;
 
     // Offset into Q,K,V,O,l,m - different for each batch and head
     int qkv_offset = (bx * gridDim.y * N * d) + (by * N * d);  // gridDim.y = nh
@@ -22,68 +23,66 @@ void forward_kernel(const float* Q, const float* K, const float* V, const int N,
     float* Vj = &sram[qotile_size * 2 + kvtile_size];
     float* S  = &sram[qotile_size * 2 + kvtile_size * 2];
 
-    for (int i = 0; i < Tr; i++) {
-        // Load Qi, Oi to SRAM
+    // Load Qi, Oi to SRAM
+    for (int x = 0; x < d; x++) {
+        Qi[(tx * d) + x] = Q[qkv_offset + (qotile_size * bz) + (tx * d) + x];
+        Oi[(tx * d) + x] = 0.0f;  // initialize Oi to zero
+    }
+
+    float row_m_prev = -INFINITY;
+    float row_l_prev = 0.0f;
+    float row_m_new, row_l_new;
+
+    for (int j = 0; j < Tc; j++) {
+        // Load Kj, Vj to SRAM
         for (int x = 0; x < d; x++) {
-            Qi[(tx * d) + x] = Q[qkv_offset + (qotile_size * i) + (tx * d) + x];
-            Oi[(tx * d) + x] = 0.0f;  // initialize Oi to zero
+            Kj[(tx * d) + x] = K[qkv_offset + (kvtile_size * j) + (tx * d) + x];
+            Vj[(tx * d) + x] = V[qkv_offset + (kvtile_size * j) + (tx * d) + x];
+        }
+        
+        // S = QK^T, row_m = rowmax(S)
+        float row_m = -INFINITY;
+        for (int y = 0; y < Bc; y++) {
+            float sum = 0;
+            for (int x = 0; x < d; x++) {
+                sum += Qi[(tx * d) + x] * Kj[(y * d) + x];
+            }
+            sum *= softmax_scale;
+            S[(Bc * tx) + y] = sum;
+            if (sum > row_m)
+                row_m = sum;
         }
 
-        float row_m_prev = -INFINITY;
-        float row_l_prev = 0.0f;
-        float row_m_new, row_l_new;
+        // Compute m
+        row_m_new = fmaxf(row_m, row_m_prev);
 
-        for (int j = 0; j < Tc; j++) {
-            // Load Kj, Vj to SRAM
-            for (int x = 0; x < d; x++) {
-                Kj[(tx * d) + x] = K[qkv_offset + (kvtile_size * j) + (tx * d) + x];
-                Vj[(tx * d) + x] = V[qkv_offset + (kvtile_size * j) + (tx * d) + x];
-            }
-            
-            // S = QK^T, row_m = rowmax(S)
-            float row_m = -INFINITY;
-            for (int y = 0; y < Bc; y++) {
-                float sum = 0;
-                for (int x = 0; x < d; x++) {
-                    sum += Qi[(tx * d) + x] * Kj[(y * d) + x];
-                }
-                sum *= softmax_scale;
-                S[(Bc * tx) + y] = sum;
-                if (sum > row_m)
-                    row_m = sum;
-            }
-
-            // Compute m
-            row_m_new = fmaxf(row_m, row_m_prev);
-
-            // P = exp(S - row_m_new), row_l = rowsum(P)
-            float row_l = 0;
-            for (int y = 0; y < Bc; y++) {
-                S[(Bc * tx) + y] = expf(S[(Bc * tx) + y] - row_m_new);
-                row_l += S[(Bc * tx) + y];
-            }
-
-            // Compute l
-            row_l_new = (__expf(row_m_prev - row_m_new) * row_l_prev) + row_l;
-            
-            // Update Oi
-            for (int x = 0; x < d; x++) {
-                float o_prev = Oi[(tx * d) + x];
-                float pv = 0;  // Pij * Vj
-                for (int y = 0; y < Bc; y++) {
-                    pv += S[(Bc * tx) + y] * Vj[(y * d) + x];
-                }
-                Oi[(tx * d) + x] = (__expf(row_m_prev - row_m_new) * o_prev) + pv;
-            }
-
-            // Update row_m_prev and row_l_prev for next key/value block
-            row_m_prev = row_m_new;
-            row_l_prev = row_l_new;
+        // P = exp(S - row_m_new), row_l = rowsum(P)
+        float row_l = 0;
+        for (int y = 0; y < Bc; y++) {
+            S[(Bc * tx) + y] = expf(S[(Bc * tx) + y] - row_m_new);
+            row_l += S[(Bc * tx) + y];
         }
+
+        // Compute l
+        row_l_new = (__expf(row_m_prev - row_m_new) * row_l_prev) + row_l;
+        
+        // Update Oi
         for (int x = 0; x < d; x++) {
-            // Write Oi to HBM
-            O[qkv_offset + (qotile_size * i) + (tx * d) + x] = Oi[(tx * d) + x] / row_l_new;
+            float o_prev = Oi[(tx * d) + x];
+            float pv = 0;  // Pij * Vj
+            for (int y = 0; y < Bc; y++) {
+                pv += S[(Bc * tx) + y] * Vj[(y * d) + x];
+            }
+            Oi[(tx * d) + x] = (__expf(row_m_prev - row_m_new) * o_prev) + pv;
         }
+
+        // Update row_m_prev and row_l_prev for next key/value block
+        row_m_prev = row_m_new;
+        row_l_prev = row_l_new;
+    }
+    for (int x = 0; x < d; x++) {
+        // Write Oi to HBM
+        O[qkv_offset + (qotile_size * bz) + (tx * d) + x] = Oi[(tx * d) + x] / row_l_new;
     }
 }
 
@@ -112,12 +111,12 @@ torch::Tensor forward_v2(torch::Tensor Q, torch::Tensor K, torch::Tensor V) {
     cudaDeviceGetAttribute(&max_sram_size, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0);
     printf("Max shared memory: %d, requested shared memory: %d\n", max_sram_size, sram_size);
 
-    dim3 grid_dim(B, nh);  // batch_size x num_heads
+    dim3 grid_dim(B, nh, Tr);  // batch_size x num_heads x num_query_blocks
     dim3 block_dim(Br);  // Br threads per block
 
     forward_kernel<<<grid_dim, block_dim, sram_size>>>(
         Q.data_ptr<float>(), K.data_ptr<float>(), V.data_ptr<float>(),
-        N, d, Tc, Tr, Bc, Br, softmax_scale,
+        N, d, Tc, Bc, Br, softmax_scale,
         O.data_ptr<float>());
     return O;
 }
